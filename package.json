@@ -4,7 +4,9 @@
   "description": "",
   "main": "extension.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --experimental-vm-modules --test tests/*.test.cjs",
+    "test:native": "gjs -m tests/native.js",
+    "lint": "eslint extension.js qrImage.js tests/"
   },
   "repository": {
     "type": "git",

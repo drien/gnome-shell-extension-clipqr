@@ -17,8 +17,7 @@
  */
 import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
-import GdkPixbuf from 'gi://GdkPixbuf';
+import Meta from 'gi://Meta';
 import St from 'gi://St';
 
 import {
@@ -31,6 +30,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import QRCode from './vendor/qrcode.js';
+import {createSvgFile, svgToPng} from './qrImage.js';
 
 const Indicator = GObject.registerClass(
   class Indicator extends PanelMenu.Button {
@@ -63,87 +63,95 @@ const Indicator = GObject.registerClass(
       });
       this.menu.addMenuItem(tooBigItem);
 
-      // The QR is derived live from the clipboard text, but copying the QR as
-      // an image overwrites the clipboard, destroying that source text. To keep
-      // the feature from being one-shot we cache the last SVG we generated (in
-      // memory only — never on disk) so we can redisplay and re-copy it after
-      // the clipboard has been clobbered. `_cachedSvg` is cleared on disable().
-      let file;
-
-      const displaySvg = (svg) => {
-        // St's background-image needs a URL, so we round-trip through a temp
-        // file. It's recreated on every open and deleted on close, so nothing
-        // sensitive lingers in /tmp.
-        const fileInfo = Gio.File.new_tmp('clipqrXXXXXX');
-        file = fileInfo[0];
-        file.replace_contents(
-          new TextEncoder().encode(svg),
-          null,
-          false,
-          Gio.FileCreateFlags.REPLACE_DESTINATION,
-          null,
-        );
-        qrWidget.set_style(`
-          background-image: url(${file.get_uri()});
-          background-size: cover;
-          width: 256px;
-          height: 256px;
-        `);
-        qrWidget.visible = true;
-        copyImageItem.visible = true;
-      };
-
       const copyImageItem = new PopupMenu.PopupMenuItem(_('Copy QR Code image'));
       this.menu.addMenuItem(copyImageItem);
-      copyImageItem.connect('activate', () => {
-        if (!this._cachedSvg) {
-          return;
+
+      const errorItem = new PopupMenu.PopupMenuItem(_('Unable to display the QR Code.'), {
+        can_focus: false,
+        hover: false,
+        activate: false,
+      });
+      this.menu.addMenuItem(errorItem);
+
+      const selection = global.display.get_selection();
+      let file = null;
+      let cachedSvg = null;
+      let imageSource = null;
+      let generation = 0;
+      let disposed = false;
+
+      const removeFile = () => {
+        if (!file) {
+          return true;
         }
         try {
-          // Rasterise straight from the cached SVG bytes in memory — this no
-          // longer depends on the display temp file existing.
-          const stream = Gio.MemoryInputStream.new_from_bytes(
-            GLib.Bytes.new(new TextEncoder().encode(this._cachedSvg)),
-          );
-          const pixbuf = GdkPixbuf.Pixbuf.new_from_stream(stream, null);
-          const [success, buffer] = pixbuf.save_to_bufferv('png', [], []);
-          if (!success) {
-            return;
-          }
-          St.Clipboard.get_default().set_content(
-            St.ClipboardType.CLIPBOARD,
-            'image/png',
-            GLib.Bytes.new(buffer),
-          );
+          file.delete(null);
+          file = null;
+          return true;
         } catch (error) {
-          console.warn('Failed to copy QR Code as image:', error);
+          console.warn('Failed to remove QR Code temporary file:', error);
+          return false;
         }
-      });
+      };
 
-      this.menu.connect('open-state-changed', (menu, open) => {
-        if (!open) {
-          if (file) {
-            file.delete(null);
-            file = null;
-          }
-          return;
-        }
-
+      const hideItems = () => {
         qrWidget.visible = false;
+        qrWidget.set_style(null);
         emptyItem.visible = false;
         tooBigItem.visible = false;
         copyImageItem.visible = false;
+        errorItem.visible = false;
+      };
 
+      const displaySvg = (svg) => {
+        try {
+          file = createSvgFile(svg);
+          qrWidget.set_style(`
+            background-image: url(${file.get_uri()});
+            background-size: cover;
+            width: 256px;
+            height: 256px;
+          `);
+          qrWidget.visible = true;
+          copyImageItem.visible = true;
+        } catch (error) {
+          removeFile();
+          cachedSvg = null;
+          errorItem.visible = true;
+          console.warn('Failed to display QR Code:', error);
+        }
+      };
+
+      const refresh = () => {
+        const request = ++generation;
+        if (disposed) {
+          return;
+        }
+        hideItems();
+        const removed = removeFile();
+        if (!this.menu.isOpen) {
+          return;
+        }
+
+        if (!removed) {
+          cachedSvg = null;
+          errorItem.visible = true;
+          return;
+        }
+
+        // Only our exact selection source permits reuse. An unrelated image,
+        // clipboard clear, or clipboard manager takeover invalidates the cache.
+        if (imageSource && cachedSvg) {
+          displaySvg(cachedSvg);
+          return;
+        }
+        cachedSvg = null;
         St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (clipboard, text) => {
+          if (disposed || request !== generation || !this.menu.isOpen) {
+            return;
+          }
           if (!text) {
-            // No text on the clipboard — most likely because we just replaced
-            // it with the QR image. Fall back to the cached QR so the user can
-            // copy it again rather than seeing it vanish.
-            if (this._cachedSvg) {
-              displaySvg(this._cachedSvg);
-            } else {
-              emptyItem.visible = true;
-            }
+            emptyItem.visible = true;
             return;
           }
 
@@ -158,18 +166,59 @@ const Indicator = GObject.registerClass(
               background: '#ffffff',
               ecl: 'M',
             });
-          }
-          catch (error) {
+          } catch (error) {
             console.warn('Got error generating QR Code:', error);
-            // Assuming a crash here is because the data is too big for the QR. Other errors are possible, but this is fine.
-            // The QR lib throws a few different errors around size, so better just to catch them all.
             tooBigItem.visible = true;
             return;
           }
-
-          this._cachedSvg = qrCode.svg();
-          displaySvg(this._cachedSvg);
+          cachedSvg = qrCode.svg();
+          displaySvg(cachedSvg);
         });
+      };
+
+      copyImageItem.connect('activate', () => {
+        if (disposed || !cachedSvg) {
+          return;
+        }
+        try {
+          // Keep the source object so owner-changed can distinguish our PNG
+          // from every other clipboard owner, even one offering identical bytes.
+          const source = Meta.SelectionSourceMemory.new('image/png', svgToPng(cachedSvg));
+          imageSource = source;
+          selection.set_owner(Meta.SelectionType.CLIPBOARD, source);
+        } catch (error) {
+          console.warn('Failed to copy QR Code as image:', error);
+        }
+      });
+
+      const ownerChangedId = selection.connect('owner-changed', (manager, type, owner) => {
+        if (type !== Meta.SelectionType.CLIPBOARD || disposed) {
+          return;
+        }
+        ++generation;
+        if (imageSource && owner === imageSource) {
+          return;
+        }
+        imageSource = null;
+        cachedSvg = null;
+        refresh();
+      });
+
+      this.menu.connect('open-state-changed', () => {
+        refresh();
+        // Text-derived state is only retained across closes for our own PNG.
+        if (!this.menu.isOpen && !imageSource) {
+          cachedSvg = null;
+        }
+      });
+
+      this.connect('destroy', () => {
+        disposed = true;
+        ++generation;
+        selection.disconnect(ownerChangedId);
+        cachedSvg = null;
+        imageSource = null;
+        removeFile();
       });
     }
   },
@@ -182,8 +231,6 @@ export default class ClipQRExtension extends Extension {
   }
 
   disable() {
-    // Drop the cached QR SVG so no clipboard-derived data outlives the extension.
-    this._indicator._cachedSvg = null;
     this._indicator.destroy();
     this._indicator = null;
   }
